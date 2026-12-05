@@ -1,6 +1,7 @@
 package com.agritrack.field.data.remote
 
 import com.agritrack.field.BuildConfig
+import com.google.gson.annotations.SerializedName
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Response
@@ -12,89 +13,157 @@ import retrofit2.http.POST
 import java.util.concurrent.TimeUnit
 
 data class SessionTokenRequestDto(
+    @SerializedName("employeeId")
     val employeeId: String,
+    @SerializedName("deviceId")
     val deviceId: String,
-    val passcode: String
+    @SerializedName("password")
+    val password: String
 )
 
 data class RefreshTokenRequestDto(
+    @SerializedName("employeeId")
     val employeeId: String,
+    @SerializedName("deviceId")
     val deviceId: String,
+    @SerializedName("refreshToken")
     val refreshToken: String
 )
 
 data class SessionTokenResponseDto(
+    @SerializedName("token")
     val token: String,
+    @SerializedName("refreshToken")
     val refreshToken: String,
+    @SerializedName("employeeId")
     val employeeId: String,
+    @SerializedName("employeeCode")
+    val employeeCode: String? = null,
+    @SerializedName("deviceId")
     val deviceId: String,
+    @SerializedName("fullName")
+    val fullName: String? = null,
+    @SerializedName("fullNameEn")
     val fullNameEn: String? = null,
+    @SerializedName("fullNameAr")
     val fullNameAr: String? = null,
+    @SerializedName("expiresAt")
     val expiresAt: String,
+    @SerializedName("refreshExpiresAt")
     val refreshExpiresAt: String? = null
 )
 
 data class LogoutResponseDto(
+    @SerializedName("ok")
     val ok: Boolean,
+    @SerializedName("revoked")
     val revoked: Int
 )
 
 data class SessionStartRequestDto(
+    @SerializedName("sessionId")
     val sessionId: String,
+    @SerializedName("deviceId")
     val deviceId: String,
+    @SerializedName("startedAtIso")
     val startedAtIso: String
 )
 
 data class SessionStartResponseDto(
+    @SerializedName("sessionId")
     val sessionId: String,
+    @SerializedName("status")
     val status: String,
+    @SerializedName("startedAt")
     val startedAt: String
 )
 
 data class SessionStopRequestDto(
+    @SerializedName("sessionId")
     val sessionId: String,
-    val endedAtIso: String,
+    @SerializedName("endAtIso")
+    val endAtIso: String,
+    @SerializedName("deviceId")
     val deviceId: String? = null,
+    @SerializedName("startedAtIso")
     val startedAtIso: String? = null,
+    @SerializedName("status")
     val status: String = "completed"
 )
 
 data class SessionStopResponseDto(
+    @SerializedName("found")
     val found: Boolean,
+    @SerializedName("sessionId")
     val sessionId: String,
-    val status: String?,
+    @SerializedName("status")
+    val status: String? = null,
+    @SerializedName("endedAt")
     val endedAt: String? = null
 )
 
 data class BatchSyncPayloadDto(
+    @SerializedName("batchId")
     val batchId: String,
+    @SerializedName("records")
     val records: List<LocationUploadDto>
 )
 
 data class LocationUploadDto(
+    @SerializedName("recordId")
     val recordId: String,
+    @SerializedName("sessionId")
     val sessionId: String,
+    @SerializedName("employeeId")
     val employeeId: String,
+    @SerializedName("deviceId")
     val deviceId: String,
+    @SerializedName("latitude")
     val latitude: Double,
+    @SerializedName("longitude")
     val longitude: Double,
+    @SerializedName("capturedAtIso")
     val capturedAtIso: String,
+    @SerializedName("capturedAtEpochMs")
     val capturedAtEpochMs: Long,
+    @SerializedName("dateStr")
     val dateStr: String,
+    @SerializedName("hour")
     val hour: Int,
+    @SerializedName("minute")
     val minute: Int,
+    @SerializedName("second")
     val second: Int,
+    @SerializedName("accuracyMeters")
     val accuracyMeters: Float,
+    @SerializedName("provider")
     val provider: String,
+    @SerializedName("batteryPercent")
     val batteryPercent: Int?
 )
 
+data class RejectedRecordDto(
+    @SerializedName("recordId")
+    val recordId: String? = null,
+    @SerializedName("code")
+    val code: String? = null,
+    @SerializedName("reason")
+    val reason: String? = null
+)
+
 data class BatchSyncAckDto(
-    val batchId: String,
-    val serverReceivedAt: String,
-    val acceptedIds: List<String>,
-    val duplicateIds: List<String>,
-    val totalPersistedForEmployee: Int
+    @SerializedName("batchId")
+    val batchId: String? = null,
+    @SerializedName("serverReceivedAt")
+    val serverReceivedAt: String? = null,
+    @SerializedName("acceptedIds")
+    val acceptedIds: List<String?>? = null,
+    @SerializedName("duplicateIds")
+    val duplicateIds: List<String?>? = null,
+    @SerializedName("rejectedRecords")
+    val rejectedRecords: List<RejectedRecordDto?>? = null,
+    @SerializedName("totalPersistedForEmployee")
+    val totalPersistedForEmployee: Int? = null
 )
 
 interface SyncApiService {
@@ -128,7 +197,8 @@ interface SyncApiService {
     @POST("api/sync/batch")
     suspend fun uploadBatch(
         @Header("Authorization") bearerToken: String,
-        @Body payload: BatchSyncPayloadDto
+        @Body payload: BatchSyncPayloadDto,
+        @Header(SyncCapabilities.HEADER_NAME) syncCapabilities: String? = null
     ): Response<BatchSyncAckDto>
 
     companion object {

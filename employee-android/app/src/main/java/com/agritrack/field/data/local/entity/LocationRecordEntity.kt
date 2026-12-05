@@ -80,5 +80,14 @@ data class LocationRecordEntity(
     val retryCount: Int = 0,
 
     @ColumnInfo(name = "last_error")
-    val lastError: String? = null
+    val lastError: String? = null,
+
+    @ColumnInfo(name = "rejection_code")
+    val rejectionCode: String? = null,
+
+    @ColumnInfo(name = "rejection_reason")
+    val rejectionReason: String? = null,
+
+    @ColumnInfo(name = "rejected_at")
+    val rejectedAt: String? = null
 )

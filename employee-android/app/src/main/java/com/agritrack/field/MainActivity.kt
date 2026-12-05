@@ -28,8 +28,10 @@ import com.agritrack.field.data.local.entity.EmployeeEntity
 import com.agritrack.field.data.local.entity.SyncQueueStateEntity
 import com.agritrack.field.data.local.entity.SyncStatus
 import com.agritrack.field.data.local.entity.TrackingSessionEntity
+import com.agritrack.field.data.remote.EmployeeAuthValidator
 import com.agritrack.field.data.remote.SessionTokenRequestDto
 import com.agritrack.field.data.remote.SyncApiService
+import com.agritrack.field.data.remote.toEmployeeEntity
 import com.agritrack.field.service.GpsTrackingForegroundService
 import com.agritrack.field.sync.SyncScheduler
 import com.agritrack.field.ui.TrackerScreen
@@ -227,15 +229,15 @@ class MainActivity : ComponentActivity() {
                     sessionFeedback = sessionFeedback,
                     isArabic = isArabic,
                     onToggleLanguage = { isArabic = !isArabic },
-                    onSignIn = { empInput, devInput, passcodeInput ->
-                        val normalizedEmp = empInput.trim().uppercase()
+                    onSignIn = { empInput, devInput, passwordInput ->
+                        val normalizedEmp = EmployeeAuthValidator.normalizeAndValidateEmployeeIdentifier(empInput)
                         val normalizedDev = devInput.trim().uppercase()
-                        if (!Regex("^(EMP|AG)-[A-Z0-9-]{1,32}$").matches(normalizedEmp)) {
-                            authError = "Enter a valid Employee ID (e.g. EMP-001)"
+                        if (normalizedEmp == null) {
+                            authError = "Enter a valid Employee ID (e.g. EMP-001) or UUID"
                             return@TrackerScreen
                         }
-                        if (normalizedDev.isEmpty() || passcodeInput.length < 4) {
-                            authError = "Device ID and passcode (4+ chars) are required"
+                        if (normalizedDev.isEmpty() || passwordInput.length < 4) {
+                            authError = "Device ID and password (4+ chars) are required"
                             return@TrackerScreen
                         }
 
@@ -247,7 +249,7 @@ class MainActivity : ComponentActivity() {
                                         SessionTokenRequestDto(
                                             employeeId = normalizedEmp,
                                             deviceId = normalizedDev,
-                                            passcode = passcodeInput
+                                            password = passwordInput
                                         )
                                     )
                                 }
@@ -255,35 +257,26 @@ class MainActivity : ComponentActivity() {
                             val response = result.getOrNull()
                             val body = response?.body()
                             if (response != null && response.isSuccessful && body != null) {
+                                val mappedEmployee = body.toEmployeeEntity()
                                 authStore.saveSession(
-                                    employeeId = body.employeeId,
-                                    deviceId = body.deviceId,
+                                    employeeId = mappedEmployee.employeeId,
+                                    deviceId = mappedEmployee.assignedDeviceId,
                                     accessToken = body.token,
                                     expiresAtIso = body.expiresAt,
                                     refreshToken = body.refreshToken
                                 )
                                 withContext(Dispatchers.IO) {
-                                    dao.upsertEmployee(
-                                        EmployeeEntity(
-                                            employeeId = body.employeeId,
-                                            fullNameEn = body.fullNameEn ?: body.employeeId,
-                                            fullNameAr = body.fullNameAr ?: body.employeeId,
-                                            employeeNumber = body.employeeId,
-                                            assignedDeviceId = body.deviceId,
-                                            accountStatus = "active",
-                                            sessionStatus = "IDLE"
-                                        )
-                                    )
+                                    dao.upsertEmployee(mappedEmployee)
                                     // Resume any records or session outbox events paused in BLOCKED_AUTH
-                                    dao.unblockAuthQueue(body.employeeId)
+                                    dao.unblockAuthQueue(mappedEmployee.employeeId)
                                 }
                                 reauthNotice = null
-                                deviceId = body.deviceId
-                                signedInEmployeeId = body.employeeId
+                                deviceId = mappedEmployee.assignedDeviceId
+                                signedInEmployeeId = mappedEmployee.employeeId
                                 SyncScheduler.triggerImmediateSyncOnConnect(
                                     context = applicationContext,
-                                    employeeId = body.employeeId,
-                                    deviceId = body.deviceId,
+                                    employeeId = mappedEmployee.employeeId,
+                                    deviceId = mappedEmployee.assignedDeviceId,
                                     forceUserRecovery = true
                                 )
                             } else {

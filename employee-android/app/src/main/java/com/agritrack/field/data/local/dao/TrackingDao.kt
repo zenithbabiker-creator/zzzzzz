@@ -15,6 +15,14 @@ import kotlinx.coroutines.flow.Flow
 import java.time.Instant
 import java.util.UUID
 
+data class RejectedRecordPersistence(
+    val recordId: String,
+    val code: String,
+    val reason: String,
+    val rejectedAt: String,
+    val errorSummary: String
+)
+
 @Dao
 interface TrackingDao {
 
@@ -65,7 +73,7 @@ interface TrackingDao {
         SET sync_status = 'RETRYABLE_FAILED',
             retry_count = retry_count + 1,
             last_error = :errorMessage
-        WHERE event_id = :eventId AND sync_status != 'SYNCED'
+        WHERE event_id = :eventId AND sync_status NOT IN ('SYNCED', 'PERMANENT_FAILED')
     """)
     suspend fun markSessionEventRetryableFailed(eventId: String, errorMessage: String?)
 
@@ -74,7 +82,7 @@ interface TrackingDao {
         SET sync_status = 'PERMANENT_FAILED',
             retry_count = retry_count + 1,
             last_error = :errorMessage
-        WHERE event_id = :eventId AND sync_status != 'SYNCED'
+        WHERE event_id = :eventId AND sync_status NOT IN ('SYNCED', 'PERMANENT_FAILED')
     """)
     suspend fun markSessionEventPermanentFailed(eventId: String, errorMessage: String?)
 
@@ -82,7 +90,7 @@ interface TrackingDao {
         UPDATE session_events_outbox
         SET sync_status = :blockedStatus,
             last_error = :errorMessage
-        WHERE event_id IN (:eventIds) AND sync_status != 'SYNCED'
+        WHERE event_id IN (:eventIds) AND sync_status NOT IN ('SYNCED', 'PERMANENT_FAILED')
     """)
     suspend fun markSessionEventsBlocked(eventIds: List<String>, blockedStatus: SyncStatus, errorMessage: String?)
 
@@ -163,9 +171,25 @@ interface TrackingDao {
     suspend fun getUnsyncedBatch(employeeId: String, batchSize: Int = 100): List<LocationRecordEntity>
 
     @Query("""
+        SELECT * FROM location_records
+        WHERE employee_id = :employeeId AND record_id IN (:recordIds)
+    """)
+    suspend fun getLocationRecordsByIds(employeeId: String, recordIds: List<String>): List<LocationRecordEntity>
+
+    @Query("SELECT * FROM location_records WHERE employee_id = :employeeId ORDER BY captured_at_epoch_ms ASC")
+    suspend fun getAllLocationRecordsForEmployee(employeeId: String): List<LocationRecordEntity>
+
+    @Query("""
         UPDATE location_records
-        SET sync_status = 'SYNCED', server_synced_at = :serverReceivedAt, last_error = NULL
-        WHERE employee_id = :employeeId AND record_id IN (:confirmedIds)
+        SET sync_status = 'SYNCED',
+            server_synced_at = :serverReceivedAt,
+            last_error = NULL,
+            rejection_code = NULL,
+            rejection_reason = NULL,
+            rejected_at = NULL
+        WHERE employee_id = :employeeId
+          AND record_id IN (:confirmedIds)
+          AND sync_status != 'PERMANENT_FAILED'
     """)
     suspend fun markBatchSynced(employeeId: String, confirmedIds: List<String>, serverReceivedAt: String)
 
@@ -174,7 +198,9 @@ interface TrackingDao {
         SET sync_status = 'RETRYABLE_FAILED',
             retry_count = retry_count + 1,
             last_error = :errorMessage
-        WHERE employee_id = :employeeId AND record_id IN (:failedIds) AND sync_status != 'SYNCED'
+        WHERE employee_id = :employeeId
+          AND record_id IN (:failedIds)
+          AND sync_status NOT IN ('SYNCED', 'PERMANENT_FAILED')
     """)
     suspend fun markBatchRetryableFailed(employeeId: String, failedIds: List<String>, errorMessage: String?)
 
@@ -183,15 +209,99 @@ interface TrackingDao {
         SET sync_status = 'PERMANENT_FAILED',
             retry_count = retry_count + 1,
             last_error = :errorMessage
-        WHERE employee_id = :employeeId AND record_id IN (:failedIds) AND sync_status != 'SYNCED'
+        WHERE employee_id = :employeeId
+          AND record_id IN (:failedIds)
+          AND sync_status NOT IN ('SYNCED', 'PERMANENT_FAILED')
     """)
     suspend fun markBatchPermanentFailed(employeeId: String, failedIds: List<String>, errorMessage: String?)
 
     @Query("""
         UPDATE location_records
+        SET sync_status = 'PERMANENT_FAILED',
+            retry_count = retry_count + 1,
+            last_error = :errorSummary,
+            rejection_code = :rejectionCode,
+            rejection_reason = :rejectionReason,
+            rejected_at = :rejectedAt
+        WHERE employee_id = :employeeId
+          AND record_id = :recordId
+          AND sync_status NOT IN ('SYNCED', 'PERMANENT_FAILED')
+    """)
+    suspend fun markRecordPermanentRejected(
+        employeeId: String,
+        recordId: String,
+        rejectionCode: String,
+        rejectionReason: String,
+        rejectedAt: String,
+        errorSummary: String
+    ): Int
+
+    @Transaction
+    suspend fun applyPartialSyncAck(
+        employeeId: String,
+        sentBatchIds: List<String>,
+        confirmedIds: List<String>,
+        serverReceivedAt: String,
+        rejectedRecords: List<RejectedRecordPersistence>,
+        omittedIds: List<String> = emptyList(),
+        omittedErrorMessage: String? = null
+    ) {
+        val sentSet = sentBatchIds.toSet()
+        val scopedConfirmed = confirmedIds.filter { it in sentSet }.distinct()
+        val scopedRejected = rejectedRecords.filter { it.recordId in sentSet }
+        val scopedOmitted = omittedIds.filter { it in sentSet }.distinct()
+
+        if (scopedConfirmed.isNotEmpty()) {
+            val existingConfirmed = getLocationRecordsByIds(employeeId, scopedConfirmed)
+                .map { it.recordId }
+                .distinct()
+            existingConfirmed.chunked(500).forEach { chunk ->
+                markBatchSynced(
+                    employeeId = employeeId,
+                    confirmedIds = chunk,
+                    serverReceivedAt = serverReceivedAt
+                )
+            }
+        }
+
+        if (scopedRejected.isNotEmpty()) {
+            val existingRejectedSet = getLocationRecordsByIds(
+                employeeId,
+                scopedRejected.map { it.recordId }
+            ).map { it.recordId }.toSet()
+
+            for (item in scopedRejected) {
+                if (item.recordId in existingRejectedSet) {
+                    markRecordPermanentRejected(
+                        employeeId = employeeId,
+                        recordId = item.recordId,
+                        rejectionCode = item.code,
+                        rejectionReason = item.reason,
+                        rejectedAt = item.rejectedAt,
+                        errorSummary = item.errorSummary
+                    )
+                }
+            }
+        }
+
+        if (scopedOmitted.isNotEmpty()) {
+            scopedOmitted.chunked(500).forEach { chunk ->
+                markBatchRetryableFailed(
+                    employeeId = employeeId,
+                    failedIds = chunk,
+                    errorMessage = omittedErrorMessage
+                )
+            }
+        }
+    }
+
+    @Query("""
+        UPDATE location_records
         SET sync_status = :blockedStatus,
             last_error = :errorMessage
-        WHERE employee_id = :employeeId AND record_id IN (:recordIds) AND sync_status != 'SYNCED'
+        WHERE employee_id = :employeeId
+          AND record_id IN (:recordIds)
+          AND sync_status NOT IN ('SYNCED', 'PERMANENT_FAILED')
     """)
     suspend fun markBatchBlocked(employeeId: String, recordIds: List<String>, blockedStatus: SyncStatus, errorMessage: String?)
 

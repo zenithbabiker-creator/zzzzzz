@@ -1,10 +1,12 @@
 package com.agritrack.field.sync
 
 import android.content.Context
+import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.agritrack.field.BuildConfig
 import com.agritrack.field.data.local.AgriTrackDatabase
+import com.agritrack.field.data.local.AuthSessionStore
 import com.agritrack.field.data.local.SecureAuthStore
 import com.agritrack.field.data.local.dao.TrackingDao
 import com.agritrack.field.data.local.entity.LocationRecordEntity
@@ -17,20 +19,37 @@ import com.agritrack.field.data.remote.RefreshTokenRequestDto
 import com.agritrack.field.data.remote.SessionStartRequestDto
 import com.agritrack.field.data.remote.SessionStopRequestDto
 import com.agritrack.field.data.remote.SyncApiService
+import com.agritrack.field.data.remote.SyncCapabilities
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CancellationException
 import retrofit2.Response
 import java.time.Instant
 import java.util.UUID
 
-class SyncWorker(
+class SyncWorker internal constructor(
     appContext: Context,
-    params: WorkerParameters
+    params: WorkerParameters,
+    private val apiServiceOverride: SyncApiService?,
+    private val databaseOverride: AgriTrackDatabase?,
+    private val authStoreOverride: AuthSessionStore?,
+    private val partialAckEnabledOverride: Boolean?
 ) : CoroutineWorker(appContext, params) {
 
+    constructor(appContext: Context, params: WorkerParameters) : this(
+        appContext = appContext,
+        params = params,
+        apiServiceOverride = null,
+        databaseOverride = null,
+        authStoreOverride = null,
+        partialAckEnabledOverride = null
+    )
+
     private val apiService: SyncApiService by lazy {
-        SyncApiService.create(BuildConfig.API_BASE_URL)
+        apiServiceOverride ?: SyncApiService.create(BuildConfig.API_BASE_URL)
     }
+
+    private fun resolvePartialAckEnabled(): Boolean =
+        partialAckEnabledOverride ?: SyncCapabilities.isPartialAckV1Enabled()
 
     private sealed interface RefreshOutcome {
         data class Success(val token: String) : RefreshOutcome
@@ -89,8 +108,8 @@ class SyncWorker(
         val deviceId = inputData.getString(KEY_DEVICE_ID) ?: return Result.failure()
         val forceUserRecovery = inputData.getBoolean(KEY_FORCE_USER_RECOVERY, false)
 
-        val authStore = SecureAuthStore(applicationContext)
-        val dao = AgriTrackDatabase.getInstance(applicationContext).trackingDao()
+        val authStore = authStoreOverride ?: SecureAuthStore(applicationContext)
+        val dao = (databaseOverride ?: AgriTrackDatabase.getInstance(applicationContext)).trackingDao()
 
         // Enforce persistent pause gate BEFORE any network call or token refresh so periodic 15-min
         // and automatic connectivity workers never loop on non-transient configuration/auth errors.
@@ -198,7 +217,7 @@ class SyncWorker(
                     slice = batch,
                     getBearer = { bearerToken },
                     onTokenRefreshed = { bearerToken = it },
-                    onPermanentFailure = { hasPermanentFailure = true }
+                    onLegacyPermanentFailure = { hasPermanentFailure = true }
                 )
             ) {
                 SliceOutcome.CompletedOrIsolated -> Unit
@@ -232,17 +251,22 @@ class SyncWorker(
 
     private suspend fun uploadLocationSlice(
         dao: TrackingDao,
-        authStore: SecureAuthStore,
+        authStore: AuthSessionStore,
         employeeId: String,
         deviceId: String,
         slice: List<LocationRecordEntity>,
         getBearer: () -> String,
         onTokenRefreshed: (String) -> Unit,
-        onPermanentFailure: () -> Unit
+        onLegacyPermanentFailure: () -> Unit,
+        forceLegacyFallback: Boolean = false,
+        fixedBatchId: String? = null
     ): SliceOutcome {
         val sliceIds = slice.map { it.recordId }
+        val partialAckEnabled = resolvePartialAckEnabled() && !forceLegacyFallback
+        val capabilityHeader = SyncCapabilities.batchCapabilityHeader(partialAckEnabled)
+
         val payload = BatchSyncPayloadDto(
-            batchId = UUID.randomUUID().toString(),
+            batchId = fixedBatchId ?: UUID.randomUUID().toString(),
             records = slice.map { rec ->
                 LocationUploadDto(
                     recordId = rec.recordId,
@@ -265,7 +289,11 @@ class SyncWorker(
         )
 
         return try {
-            var response: Response<BatchSyncAckDto> = apiService.uploadBatch("Bearer ${getBearer()}", payload)
+            var response: Response<BatchSyncAckDto> = apiService.uploadBatch(
+                bearerToken = "Bearer ${getBearer()}",
+                payload = payload,
+                syncCapabilities = capabilityHeader
+            )
             if (response.code() == 401) {
                 val rt = authStore.getSession()?.refreshToken
                 if (rt == null) {
@@ -287,7 +315,11 @@ class SyncWorker(
                 when (val refreshed = refreshAccessToken(authStore, employeeId, deviceId, rt)) {
                     is RefreshOutcome.Success -> {
                         onTokenRefreshed(refreshed.token)
-                        response = apiService.uploadBatch("Bearer ${refreshed.token}", payload)
+                        response = apiService.uploadBatch(
+                            bearerToken = "Bearer ${refreshed.token}",
+                            payload = payload,
+                            syncCapabilities = capabilityHeader
+                        )
                     }
                     RefreshOutcome.RetryableError -> {
                         dao.markBatchRetryableFailed(employeeId, sliceIds, "Token refresh temporary network/server error")
@@ -313,28 +345,58 @@ class SyncWorker(
             }
 
             val body = response.body()
-            if (response.isSuccessful && body != null) {
-                val confirmedIds = (body.acceptedIds + body.duplicateIds).distinct()
-                if (confirmedIds.isNotEmpty()) {
-                    dao.markBatchSynced(
-                        employeeId = employeeId,
-                        confirmedIds = confirmedIds,
-                        serverReceivedAt = body.serverReceivedAt
-                    )
-                }
-                // Guard against partial server acknowledgements:
-                // omitted records are NEVER marked SYNCED; mark RETRYABLE_FAILED and return Result.retry().
-                val confirmedSet = confirmedIds.toSet()
-                val omittedIds = sliceIds.filterNot { it in confirmedSet }
-                if (omittedIds.isNotEmpty()) {
-                    dao.markBatchRetryableFailed(
-                        employeeId = employeeId,
-                        failedIds = omittedIds,
-                        errorMessage = "Partial ACK: ${omittedIds.size}/${slice.size} records omitted by server"
-                    )
+            if (response.isSuccessful) {
+                if (body == null) {
+                    val err = "Protocol Error: Empty HTTP ${response.code()} batch ACK body"
+                    Log.e(TAG, err)
+                    dao.markBatchRetryableFailed(employeeId, sliceIds, err)
                     return SliceOutcome.WorkerAbort(Result.retry())
                 }
-                SliceOutcome.CompletedOrIsolated
+
+                when (
+                    val validation = BatchAckValidator.validate(
+                        expectedBatchId = payload.batchId,
+                        sentBatchIds = sliceIds,
+                        ack = body,
+                        partialAckEnabled = partialAckEnabled
+                    )
+                ) {
+                    is BatchAckValidationResult.InvalidProtocol -> {
+                        Log.e(TAG, validation.reason)
+                        dao.markBatchRetryableFailed(
+                            employeeId = employeeId,
+                            failedIds = sliceIds,
+                            errorMessage = validation.reason
+                        )
+                        return SliceOutcome.WorkerAbort(Result.retry())
+                    }
+                    is BatchAckValidationResult.Valid -> {
+                        val omittedMsg = if (validation.omittedIds.isNotEmpty()) {
+                            "Incomplete ACK: ${validation.omittedIds.size}/${slice.size} records omitted by server"
+                        } else {
+                            null
+                        }
+
+                        dao.applyPartialSyncAck(
+                            employeeId = employeeId,
+                            sentBatchIds = sliceIds,
+                            confirmedIds = validation.confirmedIds,
+                            serverReceivedAt = validation.serverReceivedAt,
+                            rejectedRecords = validation.rejectedRecords,
+                            omittedIds = validation.omittedIds,
+                            omittedErrorMessage = omittedMsg
+                        )
+
+                        if (validation.omittedIds.isNotEmpty()) {
+                            Log.e(
+                                TAG,
+                                "$omittedMsg (omittedIds=${validation.omittedIds.joinToString(",")})"
+                            )
+                            return SliceOutcome.WorkerAbort(Result.retry())
+                        }
+                        SliceOutcome.CompletedOrIsolated
+                    }
+                }
             } else {
                 val code = response.code()
                 val rawErrBody = runCatching { response.errorBody()?.string() }.getOrNull()
@@ -370,11 +432,42 @@ class SyncWorker(
                         )
                         SliceOutcome.WorkerAbort(Result.failure())
                     }
+                    capabilityHeader != null &&
+                        !forceLegacyFallback &&
+                        code == 400 &&
+                        parsedErr.code == "UNSUPPORTED_SYNC_CAPABILITY" -> {
+                        // Server rejected capability header before batch ingestion; retry once in Legacy Mode
+                        // preserving the exact same batchId and record IDs without writing SYNCED or PERMANENT_FAILED.
+                        Log.w(
+                            TAG,
+                            "Server rejected capability '$capabilityHeader' with UNSUPPORTED_SYNC_CAPABILITY; " +
+                                "falling back once to Legacy Mode for batchId=${payload.batchId}"
+                        )
+                        uploadLocationSlice(
+                            dao = dao,
+                            authStore = authStore,
+                            employeeId = employeeId,
+                            deviceId = deviceId,
+                            slice = slice,
+                            getBearer = getBearer,
+                            onTokenRefreshed = onTokenRefreshed,
+                            onLegacyPermanentFailure = onLegacyPermanentFailure,
+                            forceLegacyFallback = true,
+                            fixedBatchId = payload.batchId
+                        )
+                    }
                     code == 400 && parsedErr.code == "INVALID_RECORD" -> {
-                        // Bisect ONLY when backend explicitly reports record-level validation failure (INVALID_RECORD).
+                        // Legacy Mode & defensive fallback: bisect ONLY when backend explicitly reports INVALID_RECORD.
                         if (slice.size == 1) {
-                            dao.markBatchPermanentFailed(employeeId, sliceIds, errLabel)
-                            onPermanentFailure()
+                            dao.markRecordPermanentRejected(
+                                employeeId = employeeId,
+                                recordId = sliceIds.first(),
+                                rejectionCode = "INVALID_RECORD",
+                                rejectionReason = parsedErr.message,
+                                rejectedAt = Instant.now().toString(),
+                                errorSummary = errLabel
+                            )
+                            onLegacyPermanentFailure()
                             SliceOutcome.CompletedOrIsolated
                         } else {
                             val mid = slice.size / 2
@@ -386,7 +479,8 @@ class SyncWorker(
                                 slice = slice.subList(0, mid),
                                 getBearer = getBearer,
                                 onTokenRefreshed = onTokenRefreshed,
-                                onPermanentFailure = onPermanentFailure
+                                onLegacyPermanentFailure = onLegacyPermanentFailure,
+                                forceLegacyFallback = forceLegacyFallback
                             )
                             if (left is SliceOutcome.WorkerAbort) return left
                             uploadLocationSlice(
@@ -397,7 +491,8 @@ class SyncWorker(
                                 slice = slice.subList(mid, slice.size),
                                 getBearer = getBearer,
                                 onTokenRefreshed = onTokenRefreshed,
-                                onPermanentFailure = onPermanentFailure
+                                onLegacyPermanentFailure = onLegacyPermanentFailure,
+                                forceLegacyFallback = forceLegacyFallback
                             )
                         }
                     }
@@ -426,18 +521,21 @@ class SyncWorker(
         } catch (ce: CancellationException) {
             throw ce
         } catch (ex: Exception) {
-            dao.markBatchRetryableFailed(
-                employeeId = employeeId,
-                failedIds = sliceIds,
-                errorMessage = ex.message ?: ex::class.java.simpleName
-            )
+            Log.e(TAG, "Batch upload or Room persistence failed: ${ex.message}", ex)
+            runCatching {
+                dao.markBatchRetryableFailed(
+                    employeeId = employeeId,
+                    failedIds = sliceIds,
+                    errorMessage = ex.message ?: ex::class.java.simpleName
+                )
+            }
             SliceOutcome.WorkerAbort(Result.retry())
         }
     }
 
     private suspend fun syncSessionOutboxEvent(
         dao: TrackingDao,
-        authStore: SecureAuthStore,
+        authStore: AuthSessionStore,
         employeeId: String,
         deviceId: String,
         event: SessionEventOutboxEntity,
@@ -464,7 +562,7 @@ class SyncWorker(
                         "Bearer $bearer",
                         SessionStopRequestDto(
                             sessionId = event.sessionId,
-                            endedAtIso = event.occurredAtIso,
+                            endAtIso = event.occurredAtIso,
                             deviceId = event.deviceId,
                             startedAtIso = event.sessionStartedAtIso,
                             status = status
@@ -582,7 +680,7 @@ class SyncWorker(
     }
 
     private suspend fun refreshAccessToken(
-        authStore: SecureAuthStore,
+        authStore: AuthSessionStore,
         employeeId: String,
         deviceId: String,
         refreshToken: String
@@ -618,6 +716,7 @@ class SyncWorker(
     }
 
     companion object {
+        private const val TAG = "AgriTrackSyncWorker"
         const val KEY_EMPLOYEE_ID = "employee_id"
         const val KEY_DEVICE_ID = "device_id"
         const val KEY_FORCE_USER_RECOVERY = "force_user_recovery"

@@ -20,7 +20,25 @@ data class ReauthNoticeState(
     val reason: String
 )
 
-class SecureAuthStore(context: Context) {
+interface AuthSessionStore {
+    fun saveSession(
+        employeeId: String,
+        deviceId: String,
+        accessToken: String,
+        expiresAtIso: String,
+        refreshToken: String
+    )
+
+    fun getSession(): StoredAuthSession?
+
+    fun markReauthRequired(employeeId: String, deviceId: String, reason: String)
+
+    fun getReauthNotice(): ReauthNoticeState?
+
+    fun clear()
+}
+
+class SecureAuthStore(context: Context) : AuthSessionStore {
 
     private val masterKey: MasterKey = MasterKey.Builder(context.applicationContext)
         .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -34,7 +52,7 @@ class SecureAuthStore(context: Context) {
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
     )
 
-    fun saveSession(
+    override fun saveSession(
         employeeId: String,
         deviceId: String,
         accessToken: String,
@@ -56,7 +74,7 @@ class SecureAuthStore(context: Context) {
             .apply()
     }
 
-    fun getSession(): StoredAuthSession? {
+    override fun getSession(): StoredAuthSession? {
         val empId = prefs.getString(KEY_EMPLOYEE_ID, null) ?: return null
         val devId = prefs.getString(KEY_DEVICE_ID, null) ?: return null
         val access = prefs.getString(KEY_ACCESS_TOKEN, null) ?: return null
@@ -76,7 +94,7 @@ class SecureAuthStore(context: Context) {
      * Clears only invalid tokens and retains non-secret identity metadata so queued Room records
      * remain intact and immediately resume syncing once the employee re-authenticates.
      */
-    fun markReauthRequired(employeeId: String, deviceId: String, reason: String) {
+    override fun markReauthRequired(employeeId: String, deviceId: String, reason: String) {
         prefs.edit()
             .remove(KEY_EMPLOYEE_ID)
             .remove(KEY_DEVICE_ID)
@@ -89,7 +107,7 @@ class SecureAuthStore(context: Context) {
             .apply()
     }
 
-    fun getReauthNotice(): ReauthNoticeState? {
+    override fun getReauthNotice(): ReauthNoticeState? {
         val reason = prefs.getString(KEY_REAUTH_REASON, null) ?: return null
         val empId = prefs.getString(KEY_LAST_EMPLOYEE_ID, null) ?: return null
         val devId = prefs.getString(KEY_LAST_DEVICE_ID, null) ?: return null
@@ -100,7 +118,7 @@ class SecureAuthStore(context: Context) {
         )
     }
 
-    fun clear() {
+    override fun clear() {
         prefs.edit().clear().apply()
     }
 

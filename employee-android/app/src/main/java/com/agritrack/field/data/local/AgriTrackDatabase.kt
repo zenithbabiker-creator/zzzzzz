@@ -35,7 +35,7 @@ class Converters {
         SessionEventOutboxEntity::class,
         SyncQueueStateEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -104,6 +104,14 @@ abstract class AgriTrackDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `location_records` ADD COLUMN `rejection_code` TEXT")
+                db.execSQL("ALTER TABLE `location_records` ADD COLUMN `rejection_reason` TEXT")
+                db.execSQL("ALTER TABLE `location_records` ADD COLUMN `rejected_at` TEXT")
+            }
+        }
+
         fun getInstance(context: Context): AgriTrackDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -111,7 +119,7 @@ abstract class AgriTrackDatabase : RoomDatabase() {
                     AgriTrackDatabase::class.java,
                     "agritrack_offline.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { INSTANCE = it }
             }

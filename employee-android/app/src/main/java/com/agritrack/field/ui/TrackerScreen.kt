@@ -108,7 +108,7 @@ fun TrackerScreen(
 
                     OutlinedTextField(
                         value = employeeInput,
-                        onValueChange = { employeeInput = it.uppercase() },
+                        onValueChange = { employeeInput = it },
                         label = { Text(stringResource(R.string.employee_id_label)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()

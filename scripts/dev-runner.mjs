@@ -6,36 +6,127 @@ const rootDir = process.cwd();
 const backendDir = path.join(rootDir, 'central-backend');
 const pgDataDir = path.join(rootDir, '.pgdata');
 const pgRunDir = path.join(rootDir, '.pgrun');
-const pgBinDir = '/usr/lib/postgresql/15/bin';
+const pgHost = process.env.PGHOST || '127.0.0.1';
+const pgPort = process.env.PGPORT || '5432';
+const pgUser = process.env.PGUSER || 'agritrack';
+const pgDatabase = process.env.PGDATABASE || 'agritrack_field';
+
+function resolvePgBinDir() {
+  const base = '/usr/lib/postgresql';
+  if (!fs.existsSync(base)) return null;
+  const versions = fs
+    .readdirSync(base)
+    .filter((v) => fs.existsSync(path.join(base, v, 'bin', 'pg_ctl')))
+    .sort((a, b) => Number(b) - Number(a));
+  return versions.length > 0 ? path.join(base, versions[0], 'bin') : null;
+}
+
+function runAsAppUser(cmd) {
+  execFileSync('su', ['-s', '/bin/sh', 'appuser', '-c', cmd], { stdio: 'inherit' });
+}
+
+function installLocalPostgresIfMissing() {
+  if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+    return;
+  }
+  try {
+    console.log('[dev-runner] PostgreSQL binaries missing; installing postgresql-15...');
+    execFileSync(
+      '/bin/sh',
+      [
+        '-c',
+        'DEBIAN_FRONTEND=noninteractive apt-get update -qq && ' +
+          'DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ' +
+          '-o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" postgresql-15 || true; ' +
+          'DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold || true; ' +
+          'rm -rf /var/lib/apt/lists/*',
+      ],
+      { stdio: 'inherit' }
+    );
+  } catch (err) {
+    console.warn('[dev-runner] Automatic postgresql-15 installation failed:', err);
+  }
+}
 
 function ensureLocalPostgresRunning() {
   if (process.env.DATABASE_URL || process.env.SKIP_LOCAL_PG_BOOTSTRAP === 'true') {
     return;
   }
-  if (!fs.existsSync(pgDataDir) || !fs.existsSync(path.join(pgBinDir, 'pg_isready'))) {
+
+  let pgBinDir = resolvePgBinDir();
+  if (!pgBinDir) {
+    installLocalPostgresIfMissing();
+    pgBinDir = resolvePgBinDir();
+  }
+  if (!pgBinDir) {
+    console.warn('[dev-runner] PostgreSQL binaries not found in /usr/lib/postgresql/*/bin; skipping local PG bootstrap.');
     return;
   }
+
+  const pgIsReadyBin = path.join(pgBinDir, 'pg_isready');
   try {
-    execFileSync(path.join(pgBinDir, 'pg_isready'), ['-h', '127.0.0.1', '-p', '5432'], {
-      stdio: 'ignore',
-    });
+    execFileSync(pgIsReadyBin, ['-h', pgHost, '-p', pgPort], { stdio: 'ignore' });
+    return;
   } catch {
-    try {
-      fs.mkdirSync(pgRunDir, { recursive: true });
-      execFileSync(
-        'su',
-        [
-          '-s',
-          '/bin/sh',
-          'appuser',
-          '-c',
-          `${pgBinDir}/pg_ctl -D ${pgDataDir} -l ${pgRunDir}/postgres.log -o "-k ${pgRunDir} -p 5432 -h 127.0.0.1" start`,
-        ],
-        { stdio: 'inherit' }
-      );
-    } catch (err) {
-      console.error('[dev-runner] Could not auto-start local PostgreSQL:', err);
+    // PostgreSQL is not yet listening on pgHost:pgPort; recover or start it cleanly.
+  }
+
+  try {
+    fs.mkdirSync(pgRunDir, { recursive: true });
+    // Clear stale PID/socket locks left behind across container restarts
+    for (const stale of [
+      path.join(pgDataDir, 'postmaster.pid'),
+      path.join(pgRunDir, `.s.PGSQL.${pgPort}`),
+      path.join(pgRunDir, `.s.PGSQL.${pgPort}.lock`),
+    ]) {
+      if (fs.existsSync(stale)) {
+        fs.rmSync(stale, { force: true });
+      }
     }
+
+    const pgVersionFile = path.join(pgDataDir, 'PG_VERSION');
+    const needsInit = !fs.existsSync(pgVersionFile) || !fs.existsSync(path.join(pgDataDir, 'base'));
+    if (needsInit) {
+      fs.rmSync(pgDataDir, { recursive: true, force: true });
+      fs.mkdirSync(pgDataDir, { recursive: true });
+      execFileSync('chown', ['-R', 'appuser:appuser', pgDataDir, pgRunDir], { stdio: 'inherit' });
+      runAsAppUser(`${pgBinDir}/initdb -D ${pgDataDir} -U postgres --auth=trust`);
+      runAsAppUser(
+        `${pgBinDir}/pg_ctl -D ${pgDataDir} -l ${pgRunDir}/postgres.log -o "-k ${pgRunDir} -p ${pgPort} -h ${pgHost}" start`
+      );
+      runAsAppUser(
+        `${pgBinDir}/psql -h ${pgHost} -p ${pgPort} -U postgres -c "CREATE USER ${pgUser} WITH SUPERUSER PASSWORD 'agritrack_dev_pw';"`
+      );
+      runAsAppUser(
+        `${pgBinDir}/createdb -h ${pgHost} -p ${pgPort} -U postgres -O ${pgUser} ${pgDatabase}`
+      );
+      return;
+    }
+
+    execFileSync('chown', ['-R', 'appuser:appuser', pgDataDir, pgRunDir], { stdio: 'inherit' });
+    try {
+      runAsAppUser(
+        `${pgBinDir}/pg_ctl -D ${pgDataDir} -l ${pgRunDir}/postgres.log -o "-k ${pgRunDir} -p ${pgPort} -h ${pgHost}" start`
+      );
+    } catch {
+      // Fallback: if data dir was corrupted across container snapshot, re-initialize cleanly
+      console.warn('[dev-runner] Existing .pgdata failed to start; re-initializing clean local PostgreSQL cluster...');
+      fs.rmSync(pgDataDir, { recursive: true, force: true });
+      fs.mkdirSync(pgDataDir, { recursive: true });
+      execFileSync('chown', ['-R', 'appuser:appuser', pgDataDir, pgRunDir], { stdio: 'inherit' });
+      runAsAppUser(`${pgBinDir}/initdb -D ${pgDataDir} -U postgres --auth=trust`);
+      runAsAppUser(
+        `${pgBinDir}/pg_ctl -D ${pgDataDir} -l ${pgRunDir}/postgres.log -o "-k ${pgRunDir} -p ${pgPort} -h ${pgHost}" start`
+      );
+      runAsAppUser(
+        `${pgBinDir}/psql -h ${pgHost} -p ${pgPort} -U postgres -c "CREATE USER ${pgUser} WITH SUPERUSER PASSWORD 'agritrack_dev_pw';"`
+      );
+      runAsAppUser(
+        `${pgBinDir}/createdb -h ${pgHost} -p ${pgPort} -U postgres -O ${pgUser} ${pgDatabase}`
+      );
+    }
+  } catch (err) {
+    console.error('[dev-runner] Could not auto-start local PostgreSQL:', err);
   }
 }
 
