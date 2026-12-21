@@ -64,6 +64,11 @@ class GpsTrackingForegroundService : Service() {
                                 endedAt = System.currentTimeMillis(),
                                 targetStatus = "INTERRUPTED"
                             )
+                        SyncScheduler.triggerImmediateSyncOnConnect(
+                            context = applicationContext,
+                            employeeId = employeeId,
+                            deviceId = deviceId
+                        )
                     }
                     stopSelf()
                     return START_NOT_STICKY
@@ -72,6 +77,7 @@ class GpsTrackingForegroundService : Service() {
                 ensureNotificationChannel()
                 val notification = buildNotification(
                     employeeId = employeeId,
+                    deviceId = deviceId,
                     sessionId = sessionId,
                     bodyOverride = null
                 )
@@ -92,6 +98,11 @@ class GpsTrackingForegroundService : Service() {
                                 endedAt = System.currentTimeMillis(),
                                 targetStatus = "INTERRUPTED"
                             )
+                        SyncScheduler.triggerImmediateSyncOnConnect(
+                            context = applicationContext,
+                            employeeId = employeeId,
+                            deviceId = deviceId
+                        )
                     }
                     stopSelf()
                     return START_NOT_STICKY
@@ -177,6 +188,7 @@ class GpsTrackingForegroundService : Service() {
                         NOTIFICATION_ID,
                         buildNotification(
                             employeeId = employeeId,
+                            deviceId = deviceId,
                             sessionId = sessionId,
                             bodyOverride = getString(R.string.notification_gps_disabled)
                         )
@@ -216,7 +228,12 @@ class GpsTrackingForegroundService : Service() {
                     }
                     notificationManager.notify(
                         NOTIFICATION_ID,
-                        buildNotification(employeeId = employeeId, sessionId = sessionId, bodyOverride = null)
+                        buildNotification(
+                            employeeId = employeeId,
+                            deviceId = deviceId,
+                            sessionId = sessionId,
+                            bodyOverride = null
+                        )
                     )
                 } catch (_: SecurityException) {
                     dao.stopSessionTransaction(
@@ -224,6 +241,11 @@ class GpsTrackingForegroundService : Service() {
                         employeeId = employeeId,
                         endedAt = System.currentTimeMillis(),
                         targetStatus = "INTERRUPTED"
+                    )
+                    SyncScheduler.triggerImmediateSyncOnConnect(
+                        context = applicationContext,
+                        employeeId = employeeId,
+                        deviceId = deviceId
                     )
                     isRunning = false
                     ServiceCompat.stopForeground(
@@ -271,6 +293,7 @@ class GpsTrackingForegroundService : Service() {
 
     private fun buildNotification(
         employeeId: String,
+        deviceId: String,
         sessionId: String,
         bodyOverride: String?
     ): Notification {
@@ -287,6 +310,7 @@ class GpsTrackingForegroundService : Service() {
         val stopIntent = Intent(this, GpsTrackingForegroundService::class.java).apply {
             action = ACTION_STOP
             putExtra(EXTRA_EMPLOYEE_ID, employeeId)
+            putExtra(EXTRA_DEVICE_ID, deviceId)
             putExtra(EXTRA_SESSION_ID, sessionId)
         }
         val stopPending = PendingIntent.getService(

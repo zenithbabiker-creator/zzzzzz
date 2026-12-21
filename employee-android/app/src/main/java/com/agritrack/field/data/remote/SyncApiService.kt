@@ -32,15 +32,15 @@ data class RefreshTokenRequestDto(
 
 data class SessionTokenResponseDto(
     @SerializedName("token")
-    val token: String,
+    val token: String? = null,
     @SerializedName("refreshToken")
-    val refreshToken: String,
+    val refreshToken: String? = null,
     @SerializedName("employeeId")
-    val employeeId: String,
+    val employeeId: String? = null,
     @SerializedName("employeeCode")
     val employeeCode: String? = null,
     @SerializedName("deviceId")
-    val deviceId: String,
+    val deviceId: String? = null,
     @SerializedName("fullName")
     val fullName: String? = null,
     @SerializedName("fullNameEn")
@@ -48,7 +48,7 @@ data class SessionTokenResponseDto(
     @SerializedName("fullNameAr")
     val fullNameAr: String? = null,
     @SerializedName("expiresAt")
-    val expiresAt: String,
+    val expiresAt: String? = null,
     @SerializedName("refreshExpiresAt")
     val refreshExpiresAt: String? = null
 )
@@ -71,11 +71,11 @@ data class SessionStartRequestDto(
 
 data class SessionStartResponseDto(
     @SerializedName("sessionId")
-    val sessionId: String,
+    val sessionId: String? = null,
     @SerializedName("status")
-    val status: String,
+    val status: String? = null,
     @SerializedName("startedAt")
-    val startedAt: String
+    val startedAt: String? = null
 )
 
 data class SessionStopRequestDto(
@@ -93,9 +93,9 @@ data class SessionStopRequestDto(
 
 data class SessionStopResponseDto(
     @SerializedName("found")
-    val found: Boolean,
+    val found: Boolean? = null,
     @SerializedName("sessionId")
-    val sessionId: String,
+    val sessionId: String? = null,
     @SerializedName("status")
     val status: String? = null,
     @SerializedName("endedAt")

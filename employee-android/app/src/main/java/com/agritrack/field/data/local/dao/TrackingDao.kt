@@ -1,5 +1,6 @@
 package com.agritrack.field.data.local.dao
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -15,6 +16,11 @@ import kotlinx.coroutines.flow.Flow
 import java.time.Instant
 import java.util.UUID
 
+data class BlockedEntityRef(
+    @ColumnInfo(name = "entity_id") val entityId: String,
+    @ColumnInfo(name = "device_id") val deviceId: String
+)
+
 data class RejectedRecordPersistence(
     val recordId: String,
     val code: String,
@@ -22,6 +28,11 @@ data class RejectedRecordPersistence(
     val rejectedAt: String,
     val errorSummary: String
 )
+
+sealed interface StartSessionResult {
+    data class Started(val session: TrackingSessionEntity) : StartSessionResult
+    data class AlreadyActive(val existingSession: TrackingSessionEntity) : StartSessionResult
+}
 
 @Dao
 interface TrackingDao {
@@ -43,6 +54,9 @@ interface TrackingDao {
 
     @Query("SELECT * FROM tracking_sessions WHERE status = 'ACTIVE'")
     suspend fun getAllActiveSessions(): List<TrackingSessionEntity>
+
+    @Query("SELECT * FROM tracking_sessions WHERE employee_id = :employeeId AND status = 'ACTIVE' ORDER BY started_at_epoch_ms DESC LIMIT 1")
+    suspend fun getActiveSessionForEmployee(employeeId: String): TrackingSessionEntity?
 
     @Query("UPDATE tracking_sessions SET status = :newStatus, ended_at_epoch_ms = :endedAt WHERE session_id = :sessionId AND status = 'ACTIVE'")
     suspend fun closeActiveSession(sessionId: String, newStatus: String, endedAt: Long): Int
@@ -67,6 +81,17 @@ interface TrackingDao {
         WHERE event_id = :eventId
     """)
     suspend fun markSessionEventSynced(eventId: String, serverSyncedAt: String)
+
+    @Query("SELECT * FROM session_events_outbox WHERE event_id = :eventId LIMIT 1")
+    suspend fun getSessionEventById(eventId: String): SessionEventOutboxEntity?
+
+    @Query("""
+        UPDATE session_events_outbox
+        SET sync_status = 'RETRYABLE_FAILED',
+            last_error = :errorMessage
+        WHERE event_id = :eventId AND sync_status NOT IN ('SYNCED', 'PERMANENT_FAILED')
+    """)
+    suspend fun markSessionEventTransientRetryable(eventId: String, errorMessage: String?)
 
     @Query("""
         UPDATE session_events_outbox
@@ -109,8 +134,20 @@ interface TrackingDao {
     """)
     suspend fun unblockSessionEvents(employeeId: String, blockedStatus: SyncStatus)
 
+    @Query("""
+        UPDATE session_events_outbox
+        SET sync_status = 'PENDING',
+            retry_count = 0
+        WHERE employee_id = :employeeId AND sync_status = :blockedStatus
+    """)
+    suspend fun unblockAndResetSessionEvents(employeeId: String, blockedStatus: SyncStatus)
+
     @Transaction
-    suspend fun startSessionTransaction(session: TrackingSessionEntity) {
+    suspend fun startSessionTransaction(session: TrackingSessionEntity): StartSessionResult {
+        val existingActive = getActiveSessionForEmployee(session.employeeId)
+        if (existingActive != null) {
+            return StartSessionResult.AlreadyActive(existingActive)
+        }
         insertSession(session)
         updateEmployeeSessionStatus(session.employeeId, "TRACKING")
         val startedIso = Instant.ofEpochMilli(session.startedAtEpochMs).toString()
@@ -127,6 +164,7 @@ interface TrackingDao {
                 syncStatus = SyncStatus.PENDING
             )
         )
+        return StartSessionResult.Started(session)
     }
 
     @Transaction
@@ -192,6 +230,16 @@ interface TrackingDao {
           AND sync_status != 'PERMANENT_FAILED'
     """)
     suspend fun markBatchSynced(employeeId: String, confirmedIds: List<String>, serverReceivedAt: String)
+
+    @Query("""
+        UPDATE location_records
+        SET sync_status = 'RETRYABLE_FAILED',
+            last_error = :errorMessage
+        WHERE employee_id = :employeeId
+          AND record_id IN (:failedIds)
+          AND sync_status NOT IN ('SYNCED', 'PERMANENT_FAILED')
+    """)
+    suspend fun markBatchTransientRetryable(employeeId: String, failedIds: List<String>, errorMessage: String?)
 
     @Query("""
         UPDATE location_records
@@ -320,6 +368,14 @@ interface TrackingDao {
     """)
     suspend fun unblockLocationRecords(employeeId: String, blockedStatus: SyncStatus)
 
+    @Query("""
+        UPDATE location_records
+        SET sync_status = 'PENDING',
+            retry_count = 0
+        WHERE employee_id = :employeeId AND sync_status = :blockedStatus
+    """)
+    suspend fun unblockAndResetLocationRecords(employeeId: String, blockedStatus: SyncStatus)
+
     @Query("SELECT * FROM sync_queue_state WHERE employee_id = :employeeId LIMIT 1")
     suspend fun getSyncQueueState(employeeId: String): SyncQueueStateEntity?
 
@@ -415,8 +471,10 @@ interface TrackingDao {
 
     @Transaction
     suspend fun unblockConfigurationQueue(employeeId: String, nowMs: Long = System.currentTimeMillis()) {
-        unblockSessionEvents(employeeId, SyncStatus.BLOCKED_CONFIGURATION)
-        unblockLocationRecords(employeeId, SyncStatus.BLOCKED_CONFIGURATION)
+        // Reset retry_count strictly for operator/config-recovered BLOCKED_CONFIGURATION rows so
+        // they receive a fresh retry budget without immediately re-pausing on the first attempt.
+        unblockAndResetSessionEvents(employeeId, SyncStatus.BLOCKED_CONFIGURATION)
+        unblockAndResetLocationRecords(employeeId, SyncStatus.BLOCKED_CONFIGURATION)
         val current = getSyncQueueState(employeeId)
         if (current != null && current.pauseType == SyncQueueStateEntity.PAUSE_CONFIGURATION) {
             upsertSyncQueueState(
@@ -462,6 +520,40 @@ interface TrackingDao {
           AND sync_status IN ('PENDING', 'RETRYABLE_FAILED', 'BLOCKED_AUTH', 'BLOCKED_CONFIGURATION')
     """)
     suspend fun countUnsyncedRecordsOnce(employeeId: String): Int
+
+    @Query("SELECT record_id FROM location_records WHERE employee_id = :employeeId AND sync_status = :status")
+    suspend fun getRecordIdsByStatus(employeeId: String, status: SyncStatus): List<String>
+
+    @Query("SELECT event_id FROM session_events_outbox WHERE employee_id = :employeeId AND sync_status = :status")
+    suspend fun getSessionEventIdsByStatus(employeeId: String, status: SyncStatus): List<String>
+
+    @Query("""
+        SELECT record_id AS entity_id, device_id AS device_id
+        FROM location_records
+        WHERE employee_id = :employeeId AND sync_status = :status
+    """)
+    suspend fun getRecordRefsByStatus(employeeId: String, status: SyncStatus): List<BlockedEntityRef>
+
+    @Query("""
+        SELECT event_id AS entity_id, device_id AS device_id
+        FROM session_events_outbox
+        WHERE employee_id = :employeeId AND sync_status = :status
+    """)
+    suspend fun getSessionEventRefsByStatus(employeeId: String, status: SyncStatus): List<BlockedEntityRef>
+
+    @Query("""
+        SELECT record_id FROM location_records
+        WHERE employee_id = :employeeId
+          AND sync_status IN ('PENDING', 'RETRYABLE_FAILED', 'BLOCKED_AUTH', 'BLOCKED_CONFIGURATION')
+    """)
+    suspend fun getActiveRetryTrackedRecordIds(employeeId: String): List<String>
+
+    @Query("""
+        SELECT event_id FROM session_events_outbox
+        WHERE employee_id = :employeeId
+          AND sync_status IN ('PENDING', 'RETRYABLE_FAILED', 'BLOCKED_AUTH', 'BLOCKED_CONFIGURATION')
+    """)
+    suspend fun getActiveRetryTrackedEventIds(employeeId: String): List<String>
 
     @Query("SELECT * FROM tracking_sessions WHERE employee_id = :employeeId AND status = 'ACTIVE' ORDER BY started_at_epoch_ms DESC LIMIT 1")
     fun observeActiveSession(employeeId: String): Flow<TrackingSessionEntity?>

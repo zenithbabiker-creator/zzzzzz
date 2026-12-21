@@ -24,6 +24,7 @@ import androidx.core.location.LocationManagerCompat
 import androidx.lifecycle.lifecycleScope
 import com.agritrack.field.data.local.AgriTrackDatabase
 import com.agritrack.field.data.local.SecureAuthStore
+import com.agritrack.field.data.local.dao.StartSessionResult
 import com.agritrack.field.data.local.entity.EmployeeEntity
 import com.agritrack.field.data.local.entity.SyncQueueStateEntity
 import com.agritrack.field.data.local.entity.SyncStatus
@@ -33,14 +34,23 @@ import com.agritrack.field.data.remote.SessionTokenRequestDto
 import com.agritrack.field.data.remote.SyncApiService
 import com.agritrack.field.data.remote.toEmployeeEntity
 import com.agritrack.field.service.GpsTrackingForegroundService
+import com.agritrack.field.sync.SharedPreferencesSyncCooldownStore
+import com.agritrack.field.sync.SyncCoordinator
 import com.agritrack.field.sync.SyncScheduler
 import com.agritrack.field.ui.TrackerScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.Instant
 
 class MainActivity : ComponentActivity() {
+
+    private data class SignOutResult(
+        val didClear: Boolean,
+        val tokenToRevoke: String?,
+        val clearedGeneration: Long?
+    )
 
     private val apiService: SyncApiService by lazy {
         SyncApiService.create(BuildConfig.API_BASE_URL)
@@ -171,7 +181,15 @@ class MainActivity : ComponentActivity() {
                             sessionFeedback = "Turn on device Location (GPS) in Settings before starting."
                         } else {
                             sessionFeedback = null
-                            startEmployeeTrackingSession(empId, deviceId)
+                            val canonicalDevId = authStore.getSession()?.deviceId?.trim()
+                                .takeIf { !it.isNullOrEmpty() } ?: deviceId
+                            startEmployeeTrackingSession(
+                                employeeId = empId,
+                                deviceId = canonicalDevId,
+                                onAlreadyActive = {
+                                    sessionFeedback = "An active tracking session is already running. Stop it before starting a new one."
+                                }
+                            )
                         }
                     } else {
                         sessionFeedback = "Location permission is required to start an active tracking session."
@@ -258,17 +276,42 @@ class MainActivity : ComponentActivity() {
                             val body = response?.body()
                             if (response != null && response.isSuccessful && body != null) {
                                 val mappedEmployee = body.toEmployeeEntity()
-                                authStore.saveSession(
-                                    employeeId = mappedEmployee.employeeId,
-                                    deviceId = mappedEmployee.assignedDeviceId,
-                                    accessToken = body.token,
-                                    expiresAtIso = body.expiresAt,
-                                    refreshToken = body.refreshToken
-                                )
+                                val tokenValue = body.token?.trim().orEmpty()
+                                val refreshValue = body.refreshToken?.trim().orEmpty()
+                                val expiresAtValue = body.expiresAt?.trim().orEmpty()
+                                val hasValidExpiry = runCatching { Instant.parse(expiresAtValue) }.isSuccess
+                                if (mappedEmployee.employeeId.isEmpty() ||
+                                    mappedEmployee.assignedDeviceId.isEmpty() ||
+                                    tokenValue.isEmpty() ||
+                                    refreshValue.isEmpty() ||
+                                    !hasValidExpiry
+                                ) {
+                                    authError = "Incomplete authentication response from central backend"
+                                    return@launch
+                                }
                                 withContext(Dispatchers.IO) {
-                                    dao.upsertEmployee(mappedEmployee)
-                                    // Resume any records or session outbox events paused in BLOCKED_AUTH
-                                    dao.unblockAuthQueue(mappedEmployee.employeeId)
+                                    SyncCoordinator.withAuthStateLock(mappedEmployee.employeeId) {
+                                        authStore.saveSession(
+                                            employeeId = mappedEmployee.employeeId,
+                                            deviceId = mappedEmployee.assignedDeviceId,
+                                            accessToken = tokenValue,
+                                            expiresAtIso = expiresAtValue,
+                                            refreshToken = refreshValue
+                                        )
+                                        SyncCoordinator.bumpSessionGeneration(mappedEmployee.employeeId)
+                                        // Resume any records or session outbox events paused in BLOCKED_AUTH
+                                        // atomically with respect to authStateLock (no network calls).
+                                        dao.unblockAuthQueue(mappedEmployee.employeeId)
+                                        SharedPreferencesSyncCooldownStore(applicationContext)
+                                            .clearRefreshFailureCount(mappedEmployee.employeeId)
+                                    }
+                                    val hasActive = dao.getActiveSessionForEmployee(mappedEmployee.employeeId) != null
+                                    val employeeToSave = if (hasActive) {
+                                        mappedEmployee.copy(sessionStatus = "TRACKING")
+                                    } else {
+                                        mappedEmployee
+                                    }
+                                    dao.upsertEmployee(employeeToSave)
                                 }
                                 reauthNotice = null
                                 deviceId = mappedEmployee.assignedDeviceId
@@ -281,6 +324,7 @@ class MainActivity : ComponentActivity() {
                                 )
                             } else {
                                 authError = when (response?.code()) {
+                                    400 -> "Invalid sign-in request format"
                                     401 -> "Invalid employee credentials"
                                     403 -> "Account inactive or device conflict"
                                     429 -> "Too many failed sign-in attempts; wait 15 minutes before retrying"
@@ -293,25 +337,69 @@ class MainActivity : ComponentActivity() {
                     onSignOut = {
                         if (activeSession == null) {
                             val empId = signedInEmployeeId
-                            val currentAuth = authStore.getSession()
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                if (currentAuth != null) {
-                                    runCatching {
-                                        apiService.logoutSession("Bearer ${currentAuth.accessToken}")
+                            lifecycleScope.launch {
+                                val resolvedEmpId = empId ?: withContext(Dispatchers.IO) {
+                                    authStore.getSession()?.employeeId?.trim()?.takeIf { it.isNotEmpty() }
+                                }
+                                val signOutResult = withContext(Dispatchers.IO) {
+                                    if (resolvedEmpId != null) {
+                                        SyncCoordinator.withAuthStateLock(resolvedEmpId) {
+                                            val current = authStore.getSession()
+                                            val token = current?.takeIf { it.employeeId == resolvedEmpId }?.accessToken
+                                            if (current == null || current.employeeId == resolvedEmpId) {
+                                                authStore.clear()
+                                                val newGen = SyncCoordinator.bumpSessionGeneration(resolvedEmpId)
+                                                SignOutResult(didClear = true, tokenToRevoke = token, clearedGeneration = newGen)
+                                            } else {
+                                                SignOutResult(didClear = false, tokenToRevoke = null, clearedGeneration = null)
+                                            }
+                                        }
+                                    } else {
+                                        // Even when signedInEmployeeId is null, never clear a session that
+                                        // appeared concurrently from another sign-in flow.
+                                        val fallbackLockKey = authStore.getReauthNotice()?.employeeId?.trim()
+                                            ?.takeIf { it.isNotEmpty() } ?: "__signed_out__"
+                                        SyncCoordinator.withAuthStateLock(fallbackLockKey) {
+                                            if (authStore.getSession() == null) {
+                                                authStore.clear()
+                                                SignOutResult(didClear = true, tokenToRevoke = null, clearedGeneration = null)
+                                            } else {
+                                                SignOutResult(didClear = false, tokenToRevoke = null, clearedGeneration = null)
+                                            }
+                                        }
+                                    }
+                                }
+                                val stillSignedOut = signOutResult.didClear && withContext(Dispatchers.IO) {
+                                    if (resolvedEmpId != null) {
+                                        SyncCoordinator.withAuthStateLock(resolvedEmpId) {
+                                            authStore.getSession() == null &&
+                                                SyncCoordinator.getSessionGeneration(resolvedEmpId) == signOutResult.clearedGeneration
+                                        }
+                                    } else {
+                                        authStore.getSession() == null
+                                    }
+                                }
+                                if (stillSignedOut && resolvedEmpId != null) {
+                                    SyncScheduler.cancelSync(applicationContext, resolvedEmpId)
+                                }
+                                if (stillSignedOut) {
+                                    reauthNotice = null
+                                    sessionFeedback = null
+                                    signedInEmployeeId = null
+                                }
+                                if (!signOutResult.tokenToRevoke.isNullOrBlank()) {
+                                    launch(Dispatchers.IO) {
+                                        runCatching {
+                                            apiService.logoutSession("Bearer ${signOutResult.tokenToRevoke}")
+                                        }
                                     }
                                 }
                             }
-                            if (empId != null) {
-                                SyncScheduler.cancelSync(applicationContext, empId)
-                            }
-                            authStore.clear()
-                            reauthNotice = null
-                            sessionFeedback = null
-                            signedInEmployeeId = null
                         }
                     },
                     onStartSession = {
                         val empId = signedInEmployeeId ?: return@TrackerScreen
+                        val canonicalDevId = authStore.getSession()?.deviceId?.trim().takeIf { !it.isNullOrEmpty() } ?: deviceId
                         val hasLocation = hasLocationPermission()
                         val hasNotif = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                             ContextCompat.checkSelfPermission(
@@ -324,7 +412,13 @@ class MainActivity : ComponentActivity() {
                                 sessionFeedback = "Turn on device Location (GPS) in Settings before starting."
                             } else {
                                 sessionFeedback = null
-                                startEmployeeTrackingSession(empId, deviceId)
+                                startEmployeeTrackingSession(
+                                    employeeId = empId,
+                                    deviceId = canonicalDevId,
+                                    onAlreadyActive = {
+                                        sessionFeedback = "An active tracking session is already running. Stop it before starting a new one."
+                                    }
+                                )
                             }
                         } else {
                             val needed = mutableListOf<String>()
@@ -341,6 +435,7 @@ class MainActivity : ComponentActivity() {
                     onStopSession = {
                         val empId = signedInEmployeeId ?: return@TrackerScreen
                         val sid = activeSession?.sessionId ?: return@TrackerScreen
+                        val canonicalDevId = activeSession?.deviceId ?: deviceId
                         val endedMs = System.currentTimeMillis()
                         lifecycleScope.launch {
                             withContext(Dispatchers.IO) {
@@ -358,7 +453,7 @@ class MainActivity : ComponentActivity() {
                                 ).apply {
                                     action = GpsTrackingForegroundService.ACTION_STOP
                                     putExtra(GpsTrackingForegroundService.EXTRA_EMPLOYEE_ID, empId)
-                                    putExtra(GpsTrackingForegroundService.EXTRA_DEVICE_ID, deviceId)
+                                    putExtra(GpsTrackingForegroundService.EXTRA_DEVICE_ID, canonicalDevId)
                                     putExtra(GpsTrackingForegroundService.EXTRA_SESSION_ID, sid)
                                 }
                                 startService(stopIntent)
@@ -366,16 +461,17 @@ class MainActivity : ComponentActivity() {
                             SyncScheduler.triggerImmediateSyncOnConnect(
                                 context = applicationContext,
                                 employeeId = empId,
-                                deviceId = deviceId
+                                deviceId = canonicalDevId
                             )
                         }
                     },
                     onSyncNow = {
                         val empId = signedInEmployeeId ?: return@TrackerScreen
+                        val canonicalDevId = authStore.getSession()?.deviceId?.trim().takeIf { !it.isNullOrEmpty() } ?: deviceId
                         SyncScheduler.triggerImmediateSyncOnConnect(
                             context = applicationContext,
                             employeeId = empId,
-                            deviceId = deviceId,
+                            deviceId = canonicalDevId,
                             forceUserRecovery = true
                         )
                     }
@@ -403,34 +499,43 @@ class MainActivity : ComponentActivity() {
 
     private fun startEmployeeTrackingSession(
         employeeId: String,
-        deviceId: String
+        deviceId: String,
+        onAlreadyActive: () -> Unit = {}
     ) {
         val dao = AgriTrackDatabase.getInstance(applicationContext).trackingDao()
         lifecycleScope.launch {
             val startedMs = System.currentTimeMillis()
-            val session = TrackingSessionEntity(
+            val candidateSession = TrackingSessionEntity(
                 employeeId = employeeId,
                 deviceId = deviceId,
                 startedAtEpochMs = startedMs,
                 status = "ACTIVE"
             )
-            withContext(Dispatchers.IO) {
-                dao.startSessionTransaction(session)
+            val result = withContext(Dispatchers.IO) {
+                dao.startSessionTransaction(candidateSession)
             }
-            val intent = Intent(applicationContext, GpsTrackingForegroundService::class.java).apply {
-                action = GpsTrackingForegroundService.ACTION_START
-                putExtra(GpsTrackingForegroundService.EXTRA_EMPLOYEE_ID, employeeId)
-                putExtra(GpsTrackingForegroundService.EXTRA_DEVICE_ID, deviceId)
-                putExtra(GpsTrackingForegroundService.EXTRA_SESSION_ID, session.sessionId)
-            }
-            ContextCompat.startForegroundService(applicationContext, intent)
+            when (result) {
+                is StartSessionResult.AlreadyActive -> {
+                    onAlreadyActive()
+                }
+                is StartSessionResult.Started -> {
+                    val session = result.session
+                    val intent = Intent(applicationContext, GpsTrackingForegroundService::class.java).apply {
+                        action = GpsTrackingForegroundService.ACTION_START
+                        putExtra(GpsTrackingForegroundService.EXTRA_EMPLOYEE_ID, employeeId)
+                        putExtra(GpsTrackingForegroundService.EXTRA_DEVICE_ID, deviceId)
+                        putExtra(GpsTrackingForegroundService.EXTRA_SESSION_ID, session.sessionId)
+                    }
+                    ContextCompat.startForegroundService(applicationContext, intent)
 
-            // Queue reliable outbox sync (runs immediately when connected, or waits offline automatically)
-            SyncScheduler.triggerImmediateSyncOnConnect(
-                context = applicationContext,
-                employeeId = employeeId,
-                deviceId = deviceId
-            )
+                    // Queue reliable outbox sync (runs immediately when connected, or waits offline automatically)
+                    SyncScheduler.triggerImmediateSyncOnConnect(
+                        context = applicationContext,
+                        employeeId = employeeId,
+                        deviceId = deviceId
+                    )
+                }
+            }
         }
     }
 }

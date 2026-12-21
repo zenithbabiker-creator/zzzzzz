@@ -33,7 +33,7 @@ object EmployeeAuthValidator {
 }
 
 fun SessionTokenResponseDto.toEmployeeEntity(): EmployeeEntity {
-    val canonicalEmployeeId = employeeId.trim()
+    val canonicalEmployeeId = employeeId?.trim().orEmpty()
     val separateEmployeeCode = employeeCode?.trim()?.takeIf { it.isNotEmpty() }
     val resolvedFullName = fullName?.trim()?.takeIf { it.isNotEmpty() }
     val resolvedNameEn = fullNameEn?.trim()?.takeIf { it.isNotEmpty() }
@@ -49,7 +49,7 @@ fun SessionTokenResponseDto.toEmployeeEntity(): EmployeeEntity {
         fullNameEn = resolvedNameEn,
         fullNameAr = resolvedNameAr,
         employeeNumber = separateEmployeeCode ?: "",
-        assignedDeviceId = deviceId.trim(),
+        assignedDeviceId = deviceId?.trim().orEmpty(),
         accountStatus = "active",
         sessionStatus = "IDLE"
     )

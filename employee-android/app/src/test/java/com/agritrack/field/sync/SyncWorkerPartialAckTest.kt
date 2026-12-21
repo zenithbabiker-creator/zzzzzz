@@ -107,7 +107,9 @@ class SyncWorkerPartialAckTest {
 
     @Before
     fun setup() {
+        SyncCoordinator.clearAllForTest()
         context = ApplicationProvider.getApplicationContext()
+        SharedPreferencesSyncCooldownStore(context).clearCooldown(empId)
         db = Room.inMemoryDatabaseBuilder(context, AgriTrackDatabase::class.java)
             .allowMainThreadQueries()
             .build()
@@ -134,6 +136,8 @@ class SyncWorkerPartialAckTest {
 
     @After
     fun tearDown() {
+        SyncCoordinator.clearAllForTest()
+        SharedPreferencesSyncCooldownStore(context).clearCooldown(empId)
         responseQueue.clear()
         server.shutdown()
         db.close()
@@ -167,7 +171,8 @@ class SyncWorkerPartialAckTest {
 
     private fun buildWorker(
         partialAckEnabled: Boolean,
-        forceUserRecovery: Boolean = false
+        forceUserRecovery: Boolean = false,
+        delayedRetrySchedulerOverride: ((String, String, Long) -> Boolean)? = null
     ): SyncWorker {
         val factory = object : WorkerFactory() {
             override fun createWorker(
@@ -181,7 +186,8 @@ class SyncWorkerPartialAckTest {
                     apiServiceOverride = apiService,
                     databaseOverride = db,
                     authStoreOverride = authStore,
-                    partialAckEnabledOverride = partialAckEnabled
+                    partialAckEnabledOverride = partialAckEnabled,
+                    delayedRetrySchedulerOverride = delayedRetrySchedulerOverride
                 )
             }
         }
@@ -592,7 +598,10 @@ class SyncWorkerPartialAckTest {
         insertRecords("rec-0001")
         enqueueResponse(MockResponse().setResponseCode(429).setBody("""{"error":"Rate limit"}"""))
 
-        val result = buildWorker(partialAckEnabled = true).doWork()
+        val result = buildWorker(
+            partialAckEnabled = true,
+            delayedRetrySchedulerOverride = { _, _, _ -> false }
+        ).doWork()
         assertEquals(ListenableWorker.Result.retry(), result)
         assertEquals(SyncStatus.RETRYABLE_FAILED, db.trackingDao().getAllLocationRecordsForEmployee(empId).single().syncStatus)
     }

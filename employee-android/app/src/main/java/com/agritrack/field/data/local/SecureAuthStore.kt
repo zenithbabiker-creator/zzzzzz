@@ -60,7 +60,7 @@ class SecureAuthStore(context: Context) : AuthSessionStore {
         refreshToken: String
     ) {
         val expiresMs = runCatching { Instant.parse(expiresAtIso).toEpochMilli() }
-            .getOrElse { System.currentTimeMillis() + 3600_000L }
+            .getOrElse { 0L }
 
         prefs.edit()
             .putString(KEY_EMPLOYEE_ID, employeeId)
@@ -71,7 +71,7 @@ class SecureAuthStore(context: Context) : AuthSessionStore {
             .putString(KEY_LAST_EMPLOYEE_ID, employeeId)
             .putString(KEY_LAST_DEVICE_ID, deviceId)
             .remove(KEY_REAUTH_REASON)
-            .apply()
+            .commit()
     }
 
     override fun getSession(): StoredAuthSession? {
@@ -90,7 +90,7 @@ class SecureAuthStore(context: Context) : AuthSessionStore {
     }
 
     /**
-     * Called when the 45-day refresh token is expired or revoked after extended offline intervals.
+     * Called when the refresh token is expired or revoked after extended offline intervals.
      * Clears only invalid tokens and retains non-secret identity metadata so queued Room records
      * remain intact and immediately resume syncing once the employee re-authenticates.
      */
@@ -104,7 +104,7 @@ class SecureAuthStore(context: Context) : AuthSessionStore {
             .putString(KEY_LAST_EMPLOYEE_ID, employeeId)
             .putString(KEY_LAST_DEVICE_ID, deviceId)
             .putString(KEY_REAUTH_REASON, reason)
-            .apply()
+            .commit()
     }
 
     override fun getReauthNotice(): ReauthNoticeState? {
@@ -119,7 +119,7 @@ class SecureAuthStore(context: Context) : AuthSessionStore {
     }
 
     override fun clear() {
-        prefs.edit().clear().apply()
+        prefs.edit().clear().commit()
     }
 
     companion object {
