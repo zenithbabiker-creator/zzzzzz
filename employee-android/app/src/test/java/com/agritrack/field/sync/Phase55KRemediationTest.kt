@@ -807,7 +807,10 @@ class Phase55KRemediationTest {
             assertEquals(ListenableWorker.Result.retry(), buildWorker().doWork())
         }
         assertEquals(4, cooldownStore.getRetryCount(empId, devId, RetryEntityType.SESSION_EVENT, "evt-stop-iso", RetryFailureCategory.UNCLASSIFIED_HTTP))
-        assertNull(db.trackingDao().getSyncQueueState(empId))
+        val stopQueueState = db.trackingDao().getSyncQueueState(empId)
+        assertNotNull(stopQueueState)
+        assertEquals(SyncQueueStateEntity.PAUSE_NONE, stopQueueState?.pauseType)
+        assertNull(stopQueueState?.errorCode)
 
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse =
@@ -828,8 +831,11 @@ class Phase55KRemediationTest {
 
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                val batchId = JsonParser.parseString(request.body.readUtf8()).asJsonObject.get("batchId").asString
-                return MockResponse().setResponseCode(200).setBody(legacyAck(batchId, listOf("rec-ack-ok")))
+                val body = JsonParser.parseString(request.body.readUtf8()).asJsonObject
+                val batchId = body.get("batchId").asString
+                val sentIds = body.getAsJsonArray("records").map { it.asJsonObject.get("recordId").asString }
+                val ackIds = if ("rec-ack-ok" in sentIds) listOf("rec-ack-ok") else emptyList()
+                return MockResponse().setResponseCode(200).setBody(legacyAck(batchId, ackIds))
             }
         }
 
