@@ -166,9 +166,11 @@ class SyncWorker internal constructor(
         replaceIfEnqueued: Boolean
     ): Boolean {
         val boundedDelay = delayMs.coerceIn(RetryAfterParser.MIN_DELAY_MS, RetryAfterParser.MAX_DELAY_MS)
-        if (delayedRetrySchedulerOverride != null) {
-            return runCatching { delayedRetrySchedulerOverride.invoke(employeeId, deviceId, boundedDelay) }
-                .getOrDefault(false)
+        val schedulerOverride = delayedRetrySchedulerOverride
+        if (schedulerOverride != null) {
+            return runCatching {
+                schedulerOverride(employeeId, deviceId, boundedDelay)
+            }.getOrDefault(false)
         }
         val isSelfReschedule = tags.contains(SyncScheduler.TAG_RATE_LIMIT_RETRY)
         return runCatching {
